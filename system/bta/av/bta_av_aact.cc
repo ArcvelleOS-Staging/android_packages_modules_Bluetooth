@@ -3477,6 +3477,13 @@ void bta_av_qti_offload_req(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
       offload_start.codec_type = 10;
       break;
 
+    case BTA_AV_CODEC_TYPE_LHDCV5:
+      offload_start.codec_type = 0x40;
+      if (offload_start.mtu > MAX_2MBPS_AVDTP_MTU) {
+        offload_start.mtu = MAX_2MBPS_AVDTP_MTU;
+      }
+      break;
+
     default:
       log::info("Unknown Codec {}", offload_start.codec_type);
       return;
@@ -3623,6 +3630,9 @@ static void bta_av_offload_codec_builder(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* p
       break;
     case BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS:
       codec_type = BTA_AV_CODEC_TYPE_OPUS;
+      break;
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
+      codec_type = BTA_AV_CODEC_TYPE_LHDCV5;
       break;
     default:
       log::error("Unknown Codec type");

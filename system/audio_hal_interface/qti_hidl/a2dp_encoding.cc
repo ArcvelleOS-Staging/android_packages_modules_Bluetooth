@@ -57,12 +57,17 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE
 #include "stack/include/a2dp_vendor.h"
 #include <bluetooth/types/address.h>
 
+#include <algorithm>
+#include <cstring>
+
 #include "stack/include/a2dp_aac.h"
 #include "a2dp_encoding_qti.h"
 #include "stack/include/a2dp_sbc.h"
 #include "stack/include/a2dp_sbc_constants.h"
 #include "stack/include/a2dp_vendor_aptx_adaptive.h"
 #include "stack/include/a2dp_vendor_ldac_constants.h"
+#include "stack/include/a2dp_vendor_lhdcv5.h"
+#include "stack/include/a2dp_vendor_lhdcv5_constants.h"
 #include "bta/av/bta_av_int.h"
 #include "btif/include/btif_a2dp_source.h"
 #include "btif/include/btif_av.h"
@@ -89,6 +94,13 @@ using vendor::qti::hardware::bluetooth_audio::V2_0::AptxMode;
 using vendor::qti::hardware::bluetooth_audio::V2_0::InputMode;
 using vendor::qti::hardware::bluetooth_audio::V2_0::LdacChannelMode;
 using vendor::qti::hardware::bluetooth_audio::V2_0::LdacQualityIndex;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcChannelMode;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcChannelSplitMode;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcMaxTargetBitrate;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcMode;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcParameters;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcQualityIndex;
+using vendor::qti::hardware::bluetooth_audio::V2_0::LhdcVersion;
 using vendor::qti::hardware::bluetooth_audio::V2_0::SbcAllocMethod;
 using vendor::qti::hardware::bluetooth_audio::V2_0::SbcBlockLength;
 using vendor::qti::hardware::bluetooth_audio::V2_0::SbcChannelMode;
@@ -855,11 +867,105 @@ bool a2dp_get_selected_hal_codec_config(CodecConfiguration* codec_config) {
   LOG(INFO) << __func__ << ": CodecConfiguration=" << toString(*codec_config);
   return true;
 }
+
+static bool a2dp_get_lhdc_hal_config(const btav_a2dp_codec_config_t& current_codec,
+                                     const uint8_t* p_codec_info, LhdcParameters* lhdc_config,
+                                     uint32_t* bitrate) {
+  *lhdc_config = {};
+  lhdc_config->sampleRate = a2dp_codec_to_hal_sample_rate(current_codec);
+  switch (lhdc_config->sampleRate) {
+    case SampleRate::RATE_44100:
+    case SampleRate::RATE_48000:
+    case SampleRate::RATE_88200:
+    case SampleRate::RATE_96000:
+      break;
+    default:
+      LOG(ERROR) << __func__ << ": Unsupported LHDC sample_rate=" << current_codec.sample_rate;
+      return false;
+  }
+  lhdc_config->bitsPerSample = a2dp_codec_to_hal_bits_per_sample(current_codec);
+  if (lhdc_config->bitsPerSample != BitsPerSample::BITS_16 &&
+      lhdc_config->bitsPerSample != BitsPerSample::BITS_24) {
+    LOG(ERROR) << __func__
+               << ": Unsupported LHDC bits_per_sample=" << current_codec.bits_per_sample;
+    return false;
+  }
+  if (current_codec.channel_mode != BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO) {
+    LOG(ERROR) << __func__ << ": Unsupported LHDC channel_mode=" << current_codec.channel_mode;
+    return false;
+  }
+  lhdc_config->channelMode = LhdcChannelMode::STEREO;
+
+  uint32_t max_quality = 0;
+  uint32_t max_bitrate;
+  if (!A2DP_VendorGetMaxBitRateLhdcV5(&max_quality, p_codec_info)) {
+    return false;
+  }
+  switch (max_quality) {
+    case A2DP_LHDC_QUALITY_LOW:
+      lhdc_config->lhdcMaxTargetBitrate = LhdcMaxTargetBitrate::MAX_TARGET_BITRATE_400K;
+      max_bitrate = 400000;
+      break;
+    case A2DP_LHDC_QUALITY_MID:
+      lhdc_config->lhdcMaxTargetBitrate = LhdcMaxTargetBitrate::MAX_TARGET_BITRATE_500K;
+      max_bitrate = 500000;
+      break;
+    default:
+      lhdc_config->lhdcMaxTargetBitrate = LhdcMaxTargetBitrate::MAX_TARGET_BITRATE_900K;
+      max_bitrate = 900000;
+      break;
+  }
+
+  uint32_t quality = A2DP_LHDC_QUALITY_ABR;
+  if ((current_codec.codec_specific_1 & A2DP_LHDC_VENDOR_CMD_MASK) ==
+      A2DP_LHDC_QUALITY_MAGIC_NUM) {
+    quality = current_codec.codec_specific_1 & A2DP_LHDC_QUALITY_MASK;
+  }
+  switch (quality) {
+    case A2DP_LHDC_QUALITY_HIGH1:
+    case A2DP_LHDC_QUALITY_HIGH:
+      lhdc_config->qualityIndex = LhdcQualityIndex::QUALITY_HIGH;
+      *bitrate = 900000;
+      break;
+    case A2DP_LHDC_QUALITY_MID:
+      lhdc_config->qualityIndex = LhdcQualityIndex::QUALITY_MID;
+      *bitrate = 500000;
+      break;
+    case A2DP_LHDC_QUALITY_LOW:
+      lhdc_config->qualityIndex = LhdcQualityIndex::QUALITY_LOW;
+      *bitrate = 400000;
+      break;
+    case A2DP_LHDC_QUALITY_LOW4:
+    case A2DP_LHDC_QUALITY_LOW3:
+    case A2DP_LHDC_QUALITY_LOW2:
+    case A2DP_LHDC_QUALITY_LOW1:
+    case A2DP_LHDC_QUALITY_LOW0:
+      lhdc_config->qualityIndex = LhdcQualityIndex::QUALITY_LOW4;
+      *bitrate = 256000;
+      break;
+    default:
+      lhdc_config->qualityIndex = LhdcQualityIndex::QUALITY_ABR;
+      *bitrate = max_bitrate;
+      break;
+  }
+  *bitrate = std::min(*bitrate, max_bitrate);
+
+  uint8_t has_ll = 0;
+  if (!A2DP_VendorHasLLFlagLhdcV5(&has_ll, p_codec_info)) {
+    return false;
+  }
+  lhdc_config->lhdcMode = has_ll ? LhdcMode::LL : LhdcMode::HQ;
+  lhdc_config->lhdcVersion = LhdcVersion::LHDC_V5;
+  lhdc_config->lhdcChannelSplitMode = LhdcChannelSplitMode::A2DP_LHDC_CH_SPLIT_NONE;
+  return true;
+}
+
 bool a2dp_get_selected_hal_codec_config_2_1(CodecConfiguration_2_1* codec_config) {
   A2dpCodecConfig* a2dp_config = bta_av_get_a2dp_current_codec();
   uint8_t p_codec_info[AVDT_CODEC_SIZE];
   uint8_t codec_type;
   uint32_t bitrate = 0;
+  uint32_t lhdc_bitrate = 0;
   int cis_count = 2;
   tA2DP_ENCODER_INIT_PEER_PARAMS peer_param;
   if (codec_config == nullptr) {
@@ -1145,6 +1251,16 @@ bool a2dp_get_selected_hal_codec_config_2_1(CodecConfiguration_2_1* codec_config
       codec_config->config.ldacConfig = ldac_config;
       break;
     }
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5: {
+      codec_config->codecType = CodecType_2_1::LHDC;
+      codec_config->config.lhdcConfig = {};
+      LhdcParameters lhdc_config;
+      if (!a2dp_get_lhdc_hal_config(current_codec, p_codec_info, &lhdc_config, &lhdc_bitrate)) {
+        return false;
+      }
+      codec_config->config.lhdcConfig = lhdc_config;
+      break;
+    }
     case BTAV_A2DP_CODEC_INDEX_MAX:
       [[fallthrough]];
     default:
@@ -1169,6 +1285,8 @@ bool a2dp_get_selected_hal_codec_config_2_1(CodecConfiguration_2_1* codec_config
       int samplerate = A2DP_GetTrackSampleRate(p_codec_info);
       int bits_per_sample = 16;
       codec_config->encodedAudioBitrate = (samplerate * bits_per_sample * 2) / 4;
+    } else if ((A2DP_VendorCodecGetVendorId(p_codec_info)) == A2DP_LHDC_VENDOR_ID) {
+      codec_config->encodedAudioBitrate = lhdc_bitrate;
     } else {
       codec_config->encodedAudioBitrate = a2dp_config->getTrackBitRate();
     }
@@ -1258,7 +1376,12 @@ void get_hal_version() {
 
 static bool is_qti_hal_enabled = false;
 
-// Fall back to software encoding as QTI HIDL HAL lacks LHDC offload support.
+static bool lhdc_offload_supported() {
+  char value[PROPERTY_VALUE_MAX] = {'\0'};
+  osi_property_get("persist.vendor.qcom.bluetooth.a2dp_offload_cap", value, "");
+  return strstr(value, "lhdc") != nullptr;
+}
+
 static bool use_hw_a2dp_offload() {
   if (!btif_av_is_a2dp_offload_enabled()) {
     return false;
@@ -1271,14 +1394,26 @@ static bool use_hw_a2dp_offload() {
 
   switch (a2dp_config->getCodecConfig().codec_type) {
     case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3:
-    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
-      LOG(INFO) << __func__
-                << ": LHDC selected; using software encoding because the QTI "
-                   "HIDL offload HAL has no LHDC codec configuration";
       return false;
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
+      break;
     default:
       return true;
   }
+
+  if (hal_2_1_enabled && lhdc_offload_supported()) {
+    uint8_t p_codec_info[AVDT_CODEC_SIZE] = {};
+    LhdcParameters lhdc_config;
+    uint32_t bitrate = 0;
+    if (a2dp_config->copyOutOtaCodecConfig(p_codec_info) &&
+        a2dp_get_lhdc_hal_config(a2dp_config->getCodecConfig(), p_codec_info, &lhdc_config,
+                                 &bitrate)) {
+      return true;
+    }
+  }
+
+  LOG(INFO) << __func__ << ": LHDCv5 selected; using software encoding";
+  return false;
 }
 
 bool is_qc_hal_enabled() {
