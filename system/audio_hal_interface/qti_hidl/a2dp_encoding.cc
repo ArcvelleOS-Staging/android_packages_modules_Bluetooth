@@ -59,6 +59,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 
 #include "stack/include/a2dp_aac.h"
 #include "a2dp_encoding_qti.h"
@@ -921,6 +922,15 @@ static bool a2dp_get_lhdc_hal_config(const btav_a2dp_codec_config_t& current_cod
       A2DP_LHDC_QUALITY_MAGIC_NUM) {
     quality = current_codec.codec_specific_1 & A2DP_LHDC_QUALITY_MASK;
   }
+  // The HAL's lowest fixed bitrate is 256 kbps. Respect a 400 kbps peer floor.
+  uint32_t min_quality = 0;
+  if (!A2DP_VendorGetMinBitRateLhdcV5(&min_quality, p_codec_info) ||
+      min_quality > max_quality) {
+    return false;
+  }
+  if (quality <= A2DP_LHDC_QUALITY_HIGH1) {
+    quality = std::clamp(quality, min_quality, max_quality);
+  }
   switch (quality) {
     case A2DP_LHDC_QUALITY_HIGH1:
     case A2DP_LHDC_QUALITY_HIGH:
@@ -1379,7 +1389,18 @@ static bool is_qti_hal_enabled = false;
 static bool lhdc_offload_supported() {
   char value[PROPERTY_VALUE_MAX] = {'\0'};
   osi_property_get("persist.vendor.qcom.bluetooth.a2dp_offload_cap", value, "");
-  return strstr(value, "lhdc") != nullptr;
+  std::string_view codecs(value);
+  while (!codecs.empty()) {
+    const auto end = codecs.find('-');
+    if (codecs.substr(0, end) == "lhdc") {
+      return true;
+    }
+    if (end == std::string_view::npos) {
+      break;
+    }
+    codecs.remove_prefix(end + 1);
+  }
+  return false;
 }
 
 static bool use_hw_a2dp_offload() {
