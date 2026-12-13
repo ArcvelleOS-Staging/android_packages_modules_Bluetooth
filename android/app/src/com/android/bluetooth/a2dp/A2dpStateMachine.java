@@ -103,6 +103,8 @@ final class A2dpStateMachine extends StateMachine {
     private int mConnectionState = STATE_DISCONNECTED;
     private int mLastConnectionState = -1;
     private BluetoothCodecStatus mCodecStatus;
+    // Some sinks keep reporting Best Effort after a request. Retry only once per connection.
+    private boolean mRetriedLdacQuality;
 
     // Disconnection reason from BluetoothStatusCodes.
     private int mReason = 0;
@@ -168,6 +170,12 @@ final class A2dpStateMachine extends StateMachine {
                                     ? "null"
                                     : messageWhatToString(currentMessage.what)));
             mConnectionState = STATE_DISCONNECTED;
+            mRetriedLdacQuality = false;
+            // The next connection may report the same selectable codecs but a different
+            // active configuration. Never restore preferences against the old session.
+            synchronized (A2dpStateMachine.this) {
+                mCodecStatus = null;
+            }
 
             removeDeferredMessages(MESSAGE_DISCONNECT);
 
@@ -611,6 +619,17 @@ final class A2dpStateMachine extends StateMachine {
         }
     }
 
+    private static boolean shouldRetryLdacQuality(
+            BluetoothCodecConfig previous, BluetoothCodecConfig current) {
+        if (previous == null || current == null
+                || current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+            return false;
+        }
+        // A late codec switch or a quality reset can leave the selectable codecs unchanged.
+        return previous.getCodecType() != current.getCodecType()
+                || previous.getCodecSpecific1() != current.getCodecSpecific1();
+    }
+
     BluetoothCodecStatus getCodecStatus() {
         synchronized (this) {
             return mCodecStatus;
@@ -621,9 +640,10 @@ final class A2dpStateMachine extends StateMachine {
     @VisibleForTesting
     void processCodecConfigEvent(BluetoothCodecStatus newCodecStatus) {
         BluetoothCodecConfig prevCodecConfig = null;
-        BluetoothCodecStatus prevCodecStatus = mCodecStatus;
+        BluetoothCodecStatus prevCodecStatus;
 
         synchronized (this) {
+            prevCodecStatus = mCodecStatus;
             if (mCodecStatus != null) {
                 prevCodecConfig = mCodecStatus.getCodecConfig();
             }
@@ -653,6 +673,10 @@ final class A2dpStateMachine extends StateMachine {
             // in connected state, we need to re-check optional codec status
             // for this codec change event.
             mA2dpService.updateOptionalCodecsSupport(mDevice);
+        } else if (isConnected() && !mRetriedLdacQuality
+                && shouldRetryLdacQuality(prevCodecConfig, newCodecStatus.getCodecConfig())) {
+            mRetriedLdacQuality = mA2dpService.restoreLdacQualityOnCodecChange(
+                    mDevice, newCodecStatus.getCodecConfig());
         }
         mA2dpService.updateLowLatencyAudioSupport(mDevice);
         BluetoothCodecConfig newCodecConfig = newCodecStatus.getCodecConfig();

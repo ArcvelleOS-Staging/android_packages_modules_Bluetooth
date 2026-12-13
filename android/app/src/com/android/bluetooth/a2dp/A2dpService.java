@@ -1608,6 +1608,25 @@ public class A2dpService extends ConnectableProfile {
         }
     }
 
+    boolean restoreLdacQualityOnCodecChange(BluetoothDevice device, BluetoothCodecConfig current) {
+        if (current == null || mSharingMode || mSharingPending
+                || current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
+                || (current.getCodecSpecific1() != 0 && current.getCodecSpecific1() != 1003)
+                || getOptionalCodecsEnabled(device) != BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED) {
+            return false;
+        }
+        long preferred = getStorage().getA2dpCodecIdPreference(device);
+        BluetoothCodecType active = current.getExtendedCodecType();
+        if (active == null || (preferred != BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE
+                && preferred != active.getCodecId())) return false;
+        long saved = getSharedPreferences(A2DP_CODEC_PREFS, Context.MODE_PRIVATE).getLong(
+                getDeviceCodecPrefKey(device, active.getCodecId(), "codec_specific_1"), 0L);
+        // The stack may report Best Effort before the saved quality takes effect.
+        // Leave an explicit user selection of Best Effort alone.
+        return saved >= 1000 && saved <= 1003 && saved != current.getCodecSpecific1()
+                && applyCodecIdPreference(device);
+    }
+
     /**
      * Re-selects the codec the user last chose for a device, if the peer still offers it. Codec
      * priorities do not survive a disconnection, so the choice has to be applied again every time
