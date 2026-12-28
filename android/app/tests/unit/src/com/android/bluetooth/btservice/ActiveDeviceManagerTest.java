@@ -410,6 +410,59 @@ public class ActiveDeviceManagerTest {
         verify(mA2dpService).setActiveDevice(mSecondaryAudioDevice);
     }
 
+    @Test
+    public void secondHeadset_mediaFirst_keepCurrentUntilExplicitTransfer() {
+        doReturn(2).when(mAdapterService).getMaxConnectedAudioDevices();
+        a2dpConnected(mSecondaryAudioDevice, true);
+        headsetConnected(mSecondaryAudioDevice, true);
+        mTestLooper.dispatchAll();
+
+        a2dpConnected(mA2dpHeadsetDevice, true);
+        mTestLooper.dispatchAll();
+        headsetConnected(mA2dpHeadsetDevice, true);
+        mTestLooper.dispatchAll();
+        verify(mA2dpService, never()).setActiveDevice(mA2dpHeadsetDevice);
+        verify(mHeadsetService, never()).setActiveDevice(mA2dpHeadsetDevice);
+        assertThat(mActiveDeviceManager.getA2dpActiveDevice()).isEqualTo(mSecondaryAudioDevice);
+        assertThat(mActiveDeviceManager.getHfpActiveDevice()).isEqualTo(mSecondaryAudioDevice);
+
+        mActiveDeviceManager.setActiveDevice(
+                mA2dpHeadsetDevice, BluetoothAdapter.ACTIVE_DEVICE_ALL);
+        mTestLooper.dispatchAll();
+        verify(mA2dpService).setActiveDevice(mA2dpHeadsetDevice);
+        verify(mHeadsetService).setActiveDevice(mA2dpHeadsetDevice);
+    }
+
+    @Test
+    public void secondHeadset_callsFirst_keepCurrentAcrossProfileTimeout() {
+        doReturn(2).when(mAdapterService).getMaxConnectedAudioDevices();
+        a2dpConnected(mA2dpHeadsetDevice, true);
+        headsetConnected(mA2dpHeadsetDevice, true);
+        mTestLooper.dispatchAll();
+
+        headsetConnected(mSecondaryAudioDevice, true);
+        mTestLooper.dispatchAll();
+        mTestLooper.moveTimeForward(A2DP_HFP_SYNC_CONNECTION_TIMEOUT_MS);
+        mTestLooper.dispatchAll();
+        a2dpConnected(mSecondaryAudioDevice, true);
+        mTestLooper.dispatchAll();
+        verify(mA2dpService, never()).setActiveDevice(mSecondaryAudioDevice);
+        verify(mHeadsetService, never()).setActiveDevice(mSecondaryAudioDevice);
+        assertThat(mActiveDeviceManager.getA2dpActiveDevice()).isEqualTo(mA2dpHeadsetDevice);
+        assertThat(mActiveDeviceManager.getHfpActiveDevice()).isEqualTo(mA2dpHeadsetDevice);
+    }
+
+    @Test
+    public void headsetDisconnectedWhileWaitingForMedia_doesNotActivateAfterTimeout() {
+        headsetConnected(mA2dpHeadsetDevice, true);
+        mTestLooper.dispatchAll();
+        headsetDisconnected(mA2dpHeadsetDevice);
+        mTestLooper.dispatchAll();
+        mTestLooper.moveTimeForward(A2DP_HFP_SYNC_CONNECTION_TIMEOUT_MS);
+        mTestLooper.dispatchAll();
+        verify(mHeadsetService, never()).setActiveDevice(mA2dpHeadsetDevice);
+    }
+
     /**
      * One A2DP device is connected and disconnected later. Should then set active device to null.
      *

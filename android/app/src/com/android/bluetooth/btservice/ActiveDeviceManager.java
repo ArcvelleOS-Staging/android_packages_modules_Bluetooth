@@ -185,7 +185,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
     private static final int METADATA_MEDIA          = 0x0004;
     private static final int METADATA_GAME           = 0x0008;
     private static final int METADATA_LIVE           = 0x0040;
-    private int mAudioMode = AudioManager.MODE_INVALID;
+    private volatile int mAudioMode = AudioManager.MODE_INVALID;
 
     // Dual mode map for context_type : <Audio_Mode_Output_Only, Audio_Mode_Duplex>
     private final static HashMap<Integer, Integer[]> contextToModeBundle =
@@ -515,10 +515,24 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
         return !mHearingAidActiveDevices.isEmpty() || mLeHearingAidActiveDevice != null;
     }
 
-    // The sharing service reconnects both profiles. Neither callback is a user transfer.
-    private boolean deferSharingActivation(BluetoothDevice device) {
-        if (mAudioMode != AudioManager.MODE_NORMAL
-                || !mAdapterService.getA2dpService()
+    // An automatic connection must not replace an existing media route. A headset can
+    // connect HFP before A2DP, so check both callbacks before either selects the pair.
+    @GuardedBy("mLock")
+    private boolean deferClassicActivation(BluetoothDevice device) {
+        if (mAudioMode != AudioManager.MODE_NORMAL) {
+            return false;
+        }
+        boolean keepCurrent =
+                mA2dpActiveDevice != null
+                        && !device.equals(mA2dpActiveDevice)
+                        && mA2dpConnectedDevices.contains(mA2dpActiveDevice)
+                        && mAdapterService.getMaxConnectedAudioDevices() > 1
+                        && (mA2dpConnectedDevices.contains(device)
+                                || mAdapterService.getProfileConnectionPolicy(
+                                                device, BluetoothProfile.A2DP)
+                                        == CONNECTION_POLICY_ALLOWED);
+        if (!keepCurrent
+                && !mAdapterService.getA2dpService()
                         .map(service -> service.isSecondarySharingDevice(device)).orElse(false)) {
             return false;
         }
@@ -529,16 +543,27 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
         return true;
     }
 
-    /**
-     * Handles the active device logic for when A2DP is connected. Does the following: 1. Check if a
-     * hearing aid device is active. We will always prefer hearing aid devices, so if one is active,
-     * we will not make this A2DP device active. 2. If there is no hearing aid device active, we
-     * will make this A2DP device active. 3. We will make this device active for HFP if it's already
-     * connected to HFP 4. If dual mode is disabled, we clear the LE Audio active device to ensure
-     * mutual exclusion between classic and LE audio.
-     *
-     * @param device is the device that was connected to A2DP
-     */
+    private void activateAfterTimeout(BluetoothDevice device, int profile) {
+        boolean media = profile == BluetoothProfile.A2DP;
+        synchronized (mLock) {
+            if (!device.equals(mPendingClassicActiveDevice)) {
+                return;
+            }
+            mPendingClassicActiveDevice = null;
+            // A call can end or a headset can disconnect while its other profile is pending.
+            if (!(media ? mA2dpConnectedDevices : mHfpConnectedDevices).contains(device)
+                    || deferClassicActivation(device)) {
+                return;
+            }
+        }
+        if (media) {
+            setA2dpActiveDevice(device, /* stopAudio= */ true);
+        } else {
+            setHfpActiveDevice(device);
+        }
+    }
+
+    /** Select a new A2DP route only when automatic activation is appropriate. */
     private void handleA2dpConnected(BluetoothDevice device) {
         synchronized (mLock) {
             Log.i(TAG, "handleA2dpConnected: " + device);
@@ -559,7 +584,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
             }
 
             if (!isAnyHearingAidDeviceActive()) {
-                if (deferSharingActivation(device)) {
+                if (deferClassicActivation(device)) {
                     return;
                 }
                 if (mHfpConnectedDevices.contains(device)) {
@@ -586,10 +611,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
                     mPendingClassicActiveDevice = device;
                     // Activate A2DP if HFP is failed to connect.
                     mHandler.postDelayed(
-                            () -> {
-                                Log.w(TAG, "HFP connection timeout. Activate A2DP for " + device);
-                                setA2dpActiveDevice(device, /* stopAudio= */ true);
-                            },
+                            () -> activateAfterTimeout(device, BluetoothProfile.A2DP),
                             mPendingClassicActiveDevice,
                             A2DP_HFP_SYNC_CONNECTION_TIMEOUT_MS);
                 }
@@ -597,16 +619,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
         }
     }
 
-    /**
-     * Handles the active device logic for when HFP is connected. Does the following: 1. Check if a
-     * hearing aid device is active. We will always prefer hearing aid devices, so if one is active,
-     * we will not make this HFP device active. 2. If there is no hearing aid device active, we will
-     * make this HFP device active. 3. We will make this device active for A2DP if it's already
-     * connected to A2DP 4. If dual mode is disabled, we clear the LE Audio active device to ensure
-     * mutual exclusion between classic and LE audio.
-     *
-     * @param device is the device that was connected to A2DP
-     */
+    /** Keep call audio with the selected media device when both profiles connect. */
     private void handleHfpConnected(BluetoothDevice device) {
         synchronized (mLock) {
             Log.i(TAG, "handleHfpConnected: " + device);
@@ -627,7 +640,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
             }
 
             if (!isAnyHearingAidDeviceActive()) {
-                if (deferSharingActivation(device)) {
+                if (deferClassicActivation(device)) {
                     return;
                 }
                 if (mA2dpConnectedDevices.contains(device)) {
@@ -660,10 +673,7 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
                     mPendingClassicActiveDevice = device;
                     // Activate HFP if A2DP is failed to connect.
                     mHandler.postDelayed(
-                            () -> {
-                                Log.w(TAG, "A2DP connection timeout. Activate HFP for " + device);
-                                setHfpActiveDevice(device);
-                            },
+                            () -> activateAfterTimeout(device, BluetoothProfile.HEADSET),
                             mPendingClassicActiveDevice,
                             A2DP_HFP_SYNC_CONNECTION_TIMEOUT_MS);
                 }
