@@ -1864,8 +1864,18 @@ public class A2dpService extends ConnectableProfile {
             return;
         }
         BluetoothDevice keep = getActiveDevice();
-        if (keep == null && mSharingPending) {
-            keep = mSharingFallback;
+        if (mSharingPending) {
+            // The media links may already be down while changing source mode.
+            if (mSharingFallback != null) keep = mSharingFallback;
+        } else if (!mSharedDevices.isEmpty()) {
+            // Keep the original media output even if a later profile callback changed the route.
+            // The active-device callback can arrive before the disconnect is processed.
+            for (BluetoothDevice receiver : mSharedDevices) {
+                if (getConnectionState(receiver) == STATE_CONNECTED) {
+                    keep = receiver;
+                    break;
+                }
+            }
         }
         handleAudioSharingRequest(keep == null ? List.of() : List.of(keep.getAddress()));
     }
@@ -1924,6 +1934,23 @@ public class A2dpService extends ConnectableProfile {
         beginAudioSharing(devices, false);
     }
 
+    @VisibleForTesting
+    static List<BluetoothDevice> orderSharingTargets(
+            List<BluetoothDevice> devices, BluetoothDevice primary) {
+        if (devices.size() == 2 && devices.get(1).equals(primary)) {
+            return List.of(devices.get(1), devices.get(0));
+        }
+        return List.copyOf(devices);
+    }
+
+    /** Automatic profile activation must not turn a restored receiver into the main output. */
+    public boolean isSecondarySharingDevice(BluetoothDevice device) {
+        List<BluetoothDevice> targets = mSharingTargets;
+        return mSharingQuietDevices.contains(device)
+                || ((mSharingPending || mSharingMode) && targets.size() == 2
+                        && targets.get(1).equals(device));
+    }
+
     private boolean usesLeAudioInDualMode(BluetoothDevice device) {
         if (!Utils.isDualModeAudioEnabled()
                 || !Util.arrayContains(getAdapterService().getRemoteUuids(device),
@@ -1965,7 +1992,13 @@ public class A2dpService extends ConnectableProfile {
             mSharingRestoreDevices = List.copyOf(restore);
         }
         clearAudioSharingRejoin();
-        mSharingTargets = List.copyOf(devices);
+        BluetoothDevice primary = mSharingFallback;
+        if ((mSharingPending || mSharingMode) && mSharingTargets.size() == 2
+                && devices.contains(mSharingTargets.get(0))) {
+            primary = mSharingTargets.get(0);
+        }
+        mSharingTargets = orderSharingTargets(devices, primary);
+        mSharingQuietDevices.removeAll(mSharingTargets);
         mSharingPending = true;
         mSharingReconfiguring = reconfiguring;
         mSharingConnectAttempts.clear();
@@ -2073,7 +2106,7 @@ public class A2dpService extends ConnectableProfile {
             return;
         }
         BluetoothDevice active = getActiveDevice();
-        if (!mSharingTargets.isEmpty() && (active == null || !mSharingTargets.contains(active))) {
+        if (!mSharingTargets.isEmpty() && !mSharingTargets.get(0).equals(active)) {
             if (!setActiveDeviceUnchecked(mSharingTargets.get(0))) {
                 Log.w(TAG, "Audio sharing: active device not accepted yet, retrying");
                 scheduleAudioSharingRetry(500);
@@ -2345,7 +2378,8 @@ public class A2dpService extends ConnectableProfile {
             return;
         }
         Runnable keep = () -> getAdapterService().getHeadsetService().ifPresent(headset -> {
-            if (mAudioManager.getMode() == AudioManager.MODE_NORMAL
+            if (!mSharingClosed && !mSharingPending && device.equals(getActiveDevice())
+                    && mAudioManager.getMode() == AudioManager.MODE_NORMAL
                     && headset.getConnectionState(device) == STATE_CONNECTED
                     && !device.equals(headset.getActiveDevice())) {
                 Log.i(TAG, "Audio sharing: keeping call audio on " + device);

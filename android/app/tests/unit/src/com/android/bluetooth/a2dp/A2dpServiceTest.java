@@ -201,6 +201,18 @@ public class A2dpServiceTest {
     }
 
     @Test
+    public void sharingKeepsOriginalOutputRegardlessOfSelectionOrder() {
+        BluetoothDevice other = getTestDevice(6);
+        List<BluetoothDevice> pair = List.of(mDevice, other);
+        assertThat(A2dpService.orderSharingTargets(pair, other))
+                .containsExactly(other, mDevice).inOrder();
+        assertThat(A2dpService.orderSharingTargets(pair, mDevice)).isEqualTo(pair);
+        assertThat(A2dpService.orderSharingTargets(pair, null)).isEqualTo(pair);
+        assertThat(A2dpService.orderSharingTargets(List.of(other), mDevice))
+                .containsExactly(other);
+    }
+
+    @Test
     public void staleStopSharingKeepsSingleReceiverConnected() {
         connectDevice(mDevice);
         mA2dpService.stopAudioSharing();

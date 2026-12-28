@@ -515,6 +515,20 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
         return !mHearingAidActiveDevices.isEmpty() || mLeHearingAidActiveDevice != null;
     }
 
+    // The sharing service reconnects both profiles. Neither callback is a user transfer.
+    private boolean deferSharingActivation(BluetoothDevice device) {
+        if (mAudioMode != AudioManager.MODE_NORMAL
+                || !mAdapterService.getA2dpService()
+                        .map(service -> service.isSecondarySharingDevice(device)).orElse(false)) {
+            return false;
+        }
+        if (Objects.equals(mPendingClassicActiveDevice, device)) {
+            mHandler.removeCallbacksAndMessages(mPendingClassicActiveDevice);
+            mPendingClassicActiveDevice = null;
+        }
+        return true;
+    }
+
     /**
      * Handles the active device logic for when A2DP is connected. Does the following: 1. Check if a
      * hearing aid device is active. We will always prefer hearing aid devices, so if one is active,
@@ -545,8 +559,9 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
             }
 
             if (!isAnyHearingAidDeviceActive()) {
-                // New connected device: select it as active
-                // Activate HFP and A2DP at the same time if both profile already connected.
+                if (deferSharingActivation(device)) {
+                    return;
+                }
                 if (mHfpConnectedDevices.contains(device)) {
                     boolean a2dpMadeActive = setA2dpActiveDevice(device, /* stopAudio= */ true);
                     boolean hfpMadeActive = setHfpActiveDevice(device);
@@ -612,8 +627,9 @@ public class ActiveDeviceManager implements AdapterService.BluetoothStateCallbac
             }
 
             if (!isAnyHearingAidDeviceActive()) {
-                // New connected device: select it as active
-                // Activate HFP and A2DP at the same time once both profile connected.
+                if (deferSharingActivation(device)) {
+                    return;
+                }
                 if (mA2dpConnectedDevices.contains(device)) {
                     boolean a2dpMadeActive = setA2dpActiveDevice(device, /* stopAudio= */ true);
                     boolean hfpMadeActive = setHfpActiveDevice(device);
